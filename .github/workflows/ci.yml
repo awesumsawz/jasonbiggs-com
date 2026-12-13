@@ -1,0 +1,87 @@
+# CI for jason-biggs-com. Added with the agency-sdlc plugin (step 8).
+# Blocking checks passed on main when this was added (2026-12-12). The test suite doesn't yet
+# (see "Tests" below), so it reports without failing the run.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Build, style and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Pint compares against the base branch
+
+      # composer.json allows 8.2.35+, 8.3.36+, 8.4.27+ or 8.5.12+. Match production here if it differs.
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer
+          coverage: none
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install
+        run: |
+          composer install --no-interaction --prefer-dist --no-progress
+          npm ci
+
+      - name: Build assets
+        run: npm run build
+
+      - name: Prepare environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate --ansi
+
+      # Pint fails on 26 existing files on main, so only the PHP files a PR changes are checked.
+      - name: Pint (changed files)
+        if: github.event_name == 'pull_request'
+        run: |
+          files=$(git diff --name-only --diff-filter=ACMR "origin/${{ github.base_ref }}...HEAD" -- '*.php')
+          if [ -z "$files" ]; then echo "No PHP files changed."; exit 0; fi
+          vendor/bin/pint --test $files
+
+      # On main the suite stops with a fatal error in tests/Feature/BlogPostControllerTest.php, and
+      # the Breeze auth tests need a database the site no longer has. Until that's fixed, the result
+      # is reported but doesn't fail the run. Remove continue-on-error once main is green.
+      - name: Tests
+        continue-on-error: true
+        run: php artisan test
+
+      - name: Check for Playwright tests
+        id: pw
+        run: |
+          if [ -f playwright.config.ts ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "No playwright.config.ts yet; skipping."; fi
+
+      - if: steps.pw.outputs.present == 'true'
+        run: npx playwright install --with-deps chromium
+
+      - if: steps.pw.outputs.present == 'true'
+        name: Run Playwright
+        run: npx playwright test
+
+      - if: failure() && steps.pw.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
